@@ -1,0 +1,3 @@
+# Каналы и плейлисты для `uv run pipeline.py yt` — с каждого берутся 5 последних шортсов, уже скачанные пропускаются
+https://www.youtube.com/@linguamarina/shorts
+https://www.youtube.com/@SpeakEnglishWithVanessa/shorts

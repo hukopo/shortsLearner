@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Shorts Learner",
+  "version": "0.1",
+  "description": "Английские субтитры и дубляж поверх YouTube Shorts (локальный сервер server.py)",
+  "host_permissions": ["http://localhost:8777/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    { "matches": ["https://www.youtube.com/*"], "js": ["content.js"] },
+    { "matches": ["https://www.youtube.com/*"], "js": ["hook.js"], "world": "MAIN" }
+  ]
+}
