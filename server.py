@@ -1,27 +1,44 @@
 # /// script
 # requires-python = ">=3.11,<3.14"
-# dependencies = ["edge-tts>=7", "pillow>=11", "faster-whisper>=1.1"]
+# dependencies = ["edge-tts>=7", "mlx-whisper>=0.4"]
 # ///
-"""Локальный бэкенд для расширения extension/: шортс -> субтитры, перевод и английский дубляж.
+"""Локальный бэкенд расширения extension/: шортс -> субтитры, перевод и английский дубляж.
 
   uv run server.py        # слушает http://localhost:8777
 
-GET /clip?id=<youtube id> -> {"lang", "lines": [{start, end, en, ru}], "audio": [base64 mp3 | null]}
+GET /clip?id=<youtube id>&want=<id,id,...> -> {"lang", "lines": [{start, end, en, ru}], "audio": [base64 mp3 | null]}
 Английский шортс: субтитры + русский перевод. Любой другой язык: английский перевод + озвучка каждой строки.
-Результат кэшируется в content/ext-cache/<id>/.
+want — текущий шортс и следующие; всё, что выпало из этого окна, сервер бросает. Кэш — cache/<id>/.
 """
-import base64, collections, json, re, shutil, subprocess, threading, time, urllib.request
+import asyncio, base64, collections, json, re, shutil, subprocess, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from pipeline import ROOT, TRANSLATE_PROMPT, YT, ask_claude, transcribe, tts_all, whisper
+import edge_tts
+import mlx_whisper
+import numpy as np
 
-CACHE = ROOT / "content" / "ext-cache"
+CACHE = Path(__file__).parent / "cache"
+WHISPER = "mlx-community/whisper-small-mlx"  # на Apple Silicon ~6x быстрее реального времени; turbo точнее, но вдвое медленнее
 DUB_VOICE, DUB_RATE = "en-US-AndrewNeural", "-10%"  # чуть медленнее обычного — для ученика
+YT = ["yt-dlp", "--remote-components", "ejs:github", "--no-playlist", "-q", "--no-warnings"]
 whisper_lock = threading.Lock()  # один Whisper на всех; качать и переводить можно параллельно
 locks = collections.defaultdict(threading.Lock)  # один ролик не обрабатываем дважды
-wanted = set()  # текущий шортс + следующие (присылает расширение); остальное бросаем, чтобы не занимать Whisper
+# ponytail: окно одно на весь сервер — две вкладки с шортсами будут сбивать друг другу предзагрузку
+wanted = set()
+
+TRANSLATE_PROMPT = """Вот строки английских субтитров (JSON-массив). Для КАЖДОЙ строки, сохраняя порядок и количество,
+верни объект {{"en": та же фраза с нормальной пунктуацией и заглавными буквами (слова не менять), "ru": естественный русский перевод с учётом контекста}}.
+Ответь ТОЛЬКО JSON-массивом той же длины ({n}).
+{lines}"""
+
+DUB_PROMPT = """Вот строки субтитров на языке "{lang}" (JSON-массив). Для КАЖДОЙ строки, сохраняя порядок и количество,
+верни объект {{"ru": исходная фраза с нормальной пунктуацией (если язык не русский — русский перевод),
+"en": естественный разговорный английский перевод для закадрового дубляжа: простой (уровень B1), не длиннее оригинала}}.
+Ответь ТОЛЬКО JSON-массивом той же длины ({n}).
+{lines}"""
 
 
 class Skipped(Exception):
@@ -32,11 +49,32 @@ def check(vid):
     if vid not in wanted:
         raise Skipped(vid)
 
-DUB_PROMPT = """Вот строки субтитров на языке "{lang}" (JSON-массив). Для КАЖДОЙ строки, сохраняя порядок и количество,
-верни объект {{"ru": исходная фраза с нормальной пунктуацией (если язык не русский — русский перевод),
-"en": естественный разговорный английский перевод для закадрового дубляжа: простой (уровень B1), не длиннее оригинала}}.
-Ответь ТОЛЬКО JSON-массивом той же длины ({n}).
-{lines}"""
+
+def ask_claude(prompt):
+    """Локальный Claude Code CLI; вытаскиваем JSON из ответа."""
+    out = subprocess.run(["claude", "-p", "--model", "haiku"], input=prompt, check=True, capture_output=True, text=True).stdout
+    m = re.search(r"[\[{].*[\]}]", out, re.S)
+    if not m:
+        raise ValueError(f"Claude вернул не JSON: {out[:300]}")
+    return json.loads(m.group(0))
+
+
+def tts_all(jobs, limit=8):
+    """jobs: [(text, path)]. Бесплатный нейро-TTS Microsoft (edge-tts); больше ~8 запросов разом сервис рвёт."""
+    async def run():
+        sem = asyncio.Semaphore(limit)
+
+        async def one(text, path):
+            async with sem:
+                for attempt in range(4):
+                    try:
+                        return await edge_tts.Communicate(text, DUB_VOICE, rate=DUB_RATE).save(str(path))
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        await asyncio.sleep(2 * (attempt + 1))
+        await asyncio.gather(*(one(*j) for j in jobs))
+    asyncio.run(run())
 
 
 def fetch_audio(vid, d):
@@ -68,6 +106,12 @@ def fetch_parallel(url, d):
     return d / "audio.media"
 
 
+def transcribe(path):
+    r = mlx_whisper.transcribe(str(path), path_or_hf_repo=WHISPER)
+    lines = [{"start": round(s["start"], 2), "end": round(s["end"], 2), "src": s["text"].strip()} for s in r["segments"]]
+    return [l for l in lines if l["src"]], r["language"]
+
+
 def process(vid):
     d = CACHE / vid
     if (d / "clip.json").exists():
@@ -80,20 +124,20 @@ def process(vid):
     with whisper_lock:
         check(vid)  # пока ждали очередь, ролик пролистали
         t = time.time()
-        lines, lang = transcribe(audio, "small")
+        lines, lang = transcribe(audio)
     log += f", whisper {time.time() - t:.1f}с"
     t = time.time()
-    clip = {"lang": lang, "lines": lines}
     if lines:
-        src = json.dumps([l["en"] for l in lines], ensure_ascii=False)
-        prompt = (TRANSLATE_PROMPT if lang == "en" else DUB_PROMPT).format(n=len(lines), lines=src, lang=lang)
+        src = json.dumps([l.pop("src") for l in lines], ensure_ascii=False)
         check(vid)
-        tr = ask_claude(prompt, "haiku")
+        tr = ask_claude((TRANSLATE_PROMPT if lang == "en" else DUB_PROMPT).format(n=len(lines), lines=src, lang=lang))
         assert len(tr) == len(lines), f"перевод вернул {len(tr)} строк вместо {len(lines)}"
         for l, x in zip(lines, tr):
             l.update(en=x["en"], ru=x["ru"])
         if lang != "en":
-            tts_all([(l["en"], DUB_VOICE, d / f"en_{i}.mp3", DUB_RATE) for i, l in enumerate(lines) if l["en"]], limit=8)
+            check(vid)
+            tts_all([(l["en"], d / f"en_{i}.mp3") for i, l in enumerate(lines) if l["en"]])
+    clip = {"lang": lang, "lines": lines}
     (d / "clip.json").write_text(json.dumps(clip, ensure_ascii=False, indent=1))
     print(f"{log}, перевод+озвучка {time.time() - t:.1f}с ({lang}, {len(lines)} строк)", flush=True)
     return clip
@@ -117,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(409, {"error": "пролистали"})
         except Exception as e:
             shutil.rmtree(CACHE / vid, ignore_errors=True)
-            print(f"✗ {vid}: {e}")
+            print(f"✗ {vid}: {e}", flush=True)
             return self.reply(500, {"error": str(e)[:300]})
         mp3 = [CACHE / vid / f"en_{i}.mp3" for i in range(len(clip["lines"]))]
         # звук отдаём прямо в JSON: так расширению не нужен доступ к localhost со страницы YouTube
@@ -131,11 +175,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.end_headers()
             self.wfile.write(body)
-        except BrokenPipeError:  # вкладку закрыли или ролик пролистали — ответ уже не нужен
+        except (BrokenPipeError, ConnectionResetError):  # вкладку закрыли или ролик пролистали — ответ уже не нужен
             pass
 
 
 if __name__ == "__main__":
-    whisper("small")  # грузим модель сразу, а не на первом ролике
-    print("Shorts Learner: http://localhost:8777")
+    mlx_whisper.transcribe(np.zeros(16000, np.float32), path_or_hf_repo=WHISPER)  # скачать/загрузить модель сразу
+    print("Shorts Learner: http://localhost:8777", flush=True)
     ThreadingHTTPServer(("127.0.0.1", 8777), Handler).serve_forever()
